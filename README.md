@@ -95,6 +95,28 @@ sevolve repo -o history.mp4 --music ~/Music/lofi
 - The files are checked before rendering starts, so a typo fails straight away.
 - `--music` only works with `-o`.
 
+### A soundtrack made from the history
+
+```sh
+sevolve repo -o history.mp4 --soundtrack
+```
+
+`--soundtrack` composes music from the history itself, so what you hear follows what you see.
+Before recording, sevolve works out when every commit will appear (a few seconds), writes the
+music to that, then records the video and adds the music as with `--music`.
+
+- Commits are shown on the 16th notes of the music's tempo (`--bpm`, default 122). Over the
+  first 16 bars they go from landing loosely to landing on the beat, so the picture and the
+  music move from scattered to in step together.
+- Every commit makes a small sound when it appears: a tick for additions, a click for edits
+  and a thud for deletions. Busier stretches bring in the kick, bass and hats, and quiet ones
+  drop into breakdowns. An arpeggio plays where work happened, and each of the ten busiest
+  contributors has a bell.
+- The tree swells on each kick. Very large commits land with an impact, and a shockwave
+  spreads out from their files.
+- The music is generated, not sampled, and is the same every time for the same history and
+  options.
+
 ## Several repositories at once
 
 ```sh
@@ -222,3 +244,9 @@ SEVOLVE_PLAYBACK=repo1,repo2,repo3 SEVOLVE_SPD=0.05 cargo test --release playbac
 
 To check camera smoothness, record with the hidden `--camera-log cam.csv` option and run
 `python3 tools/camstats.py cam.csv`.
+
+The soundtrack lives in `src/sound/`: `mod.rs` arranges it, `voices.rs` has the instruments
+and `dsp.rs` the filters and effects. Hidden options help when tuning it:
+`--soundtrack-only out.wav` writes just the music without recording, `--grid-ramp` sets how
+many bars commits take to land on the beat, and `--event-log events.csv` writes each commit
+with the time it was shown.

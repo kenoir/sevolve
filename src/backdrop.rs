@@ -86,7 +86,8 @@ impl Backdrop {
 
     /// Draw the background for a view of `size`; `drift` is a slow parallax offset in pixels
     /// (from the camera), `now` the animation clock.
-    pub fn draw(&self, size: Vec2, now: f32, drift: Vec2) {
+    /// `pulse` (0 to 1) brightens the glows on the beat.
+    pub fn draw(&self, size: Vec2, now: f32, drift: Vec2, pulse: f32) {
         let full = |t: &Texture2D, color: Color| {
             draw_texture_ex(t, 0.0, 0.0, color, DrawTextureParams { dest_size: Some(size), ..Default::default() });
         };
@@ -101,7 +102,7 @@ impl Backdrop {
                 &self.glow,
                 centre.x - d * 0.5,
                 centre.y - d * 0.5,
-                with_alpha(color, alpha),
+                with_alpha(color, alpha * (1.0 + 0.9 * pulse)),
                 DrawTextureParams { dest_size: Some(vec2(d, d)), ..Default::default() },
             );
         }

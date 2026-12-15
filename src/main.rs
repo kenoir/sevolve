@@ -5,6 +5,7 @@ mod log;
 mod record;
 mod report;
 mod scene;
+mod sound;
 mod tree;
 mod util;
 
@@ -107,6 +108,26 @@ struct Args {
     #[arg(long, hide = true)]
     camera_log: Option<PathBuf>,
 
+    /// Write every played commit with the time it was shown to this CSV file (for tuning).
+    #[arg(long, hide = true)]
+    event_log: Option<PathBuf>,
+
+    /// Compose a soundtrack from the history and add it to the recording (needs -o).
+    #[arg(long, conflicts_with = "music")]
+    soundtrack: bool,
+
+    /// Write the soundtrack to this WAV file and stop, without recording (for tuning).
+    #[arg(long, hide = true)]
+    soundtrack_only: Option<PathBuf>,
+
+    /// Tempo: commits are shown on its 16th notes. Defaults to 122 with --soundtrack.
+    #[arg(long)]
+    bpm: Option<f64>,
+
+    /// Bars over which commits move from landing freely to landing on the beat (with --bpm).
+    #[arg(long, hide = true, default_value_t = 16.0)]
+    grid_ramp: f32,
+
     /// Print each commit as it is played, and other detail.
     #[arg(short, long)]
     verbose: bool,
@@ -125,6 +146,9 @@ enum CameraMode {
 /// Seconds the final overview is held before a recording ends.
 const HOLD: f32 = 4.0;
 
+/// Tempo of --soundtrack when --bpm isn't given.
+const DEFAULT_BPM: f64 = 122.0;
+
 const CONTROLS: &str = "Controls:
   Space        pause / resume
   + / -        double / halve playback speed
@@ -138,6 +162,14 @@ fn main() {
     report::configure(args.quiet, args.verbose);
     if args.seconds_per_day <= 0.0 || args.fps == 0 || args.layout_speed <= 0.0 || args.outro < 0.0 || args.intro < 0.0 {
         error!("--seconds-per-day, --fps and --layout-speed must be positive, and --outro and --intro not negative");
+        exit(2);
+    }
+    if args.soundtrack && args.output.is_none() {
+        error!("--soundtrack needs -o/--output: the soundtrack is added to recorded videos");
+        exit(2);
+    }
+    if args.bpm.is_some_and(|b| b <= 0.0) {
+        error!("--bpm must be positive");
         exit(2);
     }
     let started = Instant::now();
@@ -170,6 +202,16 @@ fn main() {
         format_duration(length),
         args.seconds_per_day
     );
+    if let Some(path) = &args.soundtrack_only {
+        let (wav, _) = make_soundtrack(&args, &commits, &repos);
+        if let Err(e) = std::fs::rename(&wav, path) {
+            error!("cannot write {}: {e}", path.display());
+            exit(1);
+        }
+        info!("wrote {}", path.display());
+        return;
+    }
+    let soundtrack = args.soundtrack.then(|| make_soundtrack(&args, &commits, &repos));
     match &args.output {
         Some(o) => info!("opening a {}x{} window to record {}...", args.width, args.height, o.display()),
         None => info!("opening a {}x{} window... (Space pauses, +/- change speed, Esc quits)", args.width, args.height),
@@ -189,33 +231,80 @@ fn main() {
         },
         ..Default::default()
     };
-    macroquad::Window::from_config(conf, run(args, commits, repos));
+    macroquad::Window::from_config(conf, run(args, commits, repos, soundtrack));
 }
 
-async fn run(args: Args, commits: Vec<log::Commit>, repos: Vec<String>) {
+/// The scene settings the command line asks for.
+fn scene_options(args: &Args, repos: Vec<String>) -> Options {
     let title = args.title.clone().unwrap_or_else(|| match repos.len() {
         1..=3 => repos.join(" · "),
         // The status line already counts them.
         _ => String::new(),
     });
-    let mut scene = Scene::new(
-        commits,
-        Options {
-            title,
-            seconds_per_day: args.seconds_per_day,
-            auto_skip: args.auto_skip,
-            user_idle: args.user_idle,
-            layout_speed: args.layout_speed,
-            show_filenames: !args.hide_filenames,
-            show_dirnames: !args.hide_dirnames,
-            show_usernames: !args.hide_usernames,
-            show_legend: !args.hide_legend,
-            repos,
-            follow: args.camera == CameraMode::Follow,
-            outro: args.outro,
-            intro: args.intro,
-        },
-    );
+    Options {
+        title,
+        seconds_per_day: args.seconds_per_day,
+        auto_skip: args.auto_skip,
+        user_idle: args.user_idle,
+        layout_speed: args.layout_speed,
+        show_filenames: !args.hide_filenames,
+        show_dirnames: !args.hide_dirnames,
+        show_usernames: !args.hide_usernames,
+        show_legend: !args.hide_legend,
+        repos,
+        follow: args.camera == CameraMode::Follow,
+        outro: args.outro,
+        intro: args.intro,
+        bpm: args.bpm.or((args.soundtrack || args.soundtrack_only.is_some()).then_some(DEFAULT_BPM)),
+        grid_ramp: args.grid_ramp,
+    }
+}
+
+/// Work out when every commit will be shown, by running the scene's clock without drawing,
+/// then compose to that and write the audio next to the output. Returns the audio file and
+/// the beats for the picture to pulse on.
+fn make_soundtrack(args: &Args, commits: &[log::Commit], repos: &[String]) -> (PathBuf, Vec<scene::Pulse>) {
+    let started = Instant::now();
+    let mut scene = Scene::new(commits.to_vec(), scene_options(args, repos.to_vec()));
+    scene.timing_only = true;
+    scene.log_played = true;
+    let dt = 1.0 / args.fps as f32;
+    let mut frames = 0u64;
+    let mut history_end = None;
+    loop {
+        scene.update(dt);
+        frames += 1;
+        if let Some(t) = scene.time_since_end() {
+            history_end.get_or_insert(scene.now() - t);
+            if t > args.outro + HOLD {
+                break;
+            }
+        }
+    }
+    let marks = sound::Marks {
+        bpm: args.bpm.unwrap_or(DEFAULT_BPM),
+        intro_end: args.intro,
+        ramp_start: scene.ramp_start(),
+        ramp_end: scene.ramp_end().unwrap_or(0.0),
+        history_end: history_end.unwrap_or(scene.now()),
+        stop: frames as f32 / args.fps as f32,
+    };
+    let track = sound::compose(&scene.played, &marks);
+    let output = args.output.as_ref().or(args.soundtrack_only.as_ref()).expect("checked in main");
+    let stem = output.file_stem().unwrap_or_default().to_string_lossy();
+    let wav = output.with_file_name(format!(".{stem}.sevolve-soundtrack.wav"));
+    if let Err(e) = sound::write_wav(&wav, &track.audio) {
+        error!("cannot write {}: {e}", wav.display());
+        exit(1);
+    }
+    info!("soundtrack: {} ({:.1}s)", track.summary, started.elapsed().as_secs_f32());
+    (wav, track.pulses)
+}
+
+async fn run(args: Args, commits: Vec<log::Commit>, repos: Vec<String>, soundtrack: Option<(PathBuf, Vec<scene::Pulse>)>) {
+    let mut scene = Scene::new(commits, scene_options(&args, repos));
+    let (soundtrack_wav, pulses) = soundtrack.unzip();
+    scene.pulses = pulses.unwrap_or_default();
     // When recording, frames are drawn into an offscreen target of exactly the requested size,
     // so the video is unaffected by how the window manager sizes the window.
     scene.font = load_font(args.font.as_deref());
@@ -225,9 +314,24 @@ async fn run(args: Args, commits: Vec<log::Commit>, repos: Vec<String>) {
         let _ = writeln!(f, "t,x,y,scale");
         f
     });
+    let mut event_log = args.event_log.as_ref().map(|p| {
+        let mut f = std::io::BufWriter::new(std::fs::File::create(p).expect("cannot create event log"));
+        let _ = writeln!(f, "t,kind,time,author,added,modified,deleted,area,ext");
+        let _ = writeln!(f, "{},intro_end,,,,,,,", args.intro);
+        let _ = writeln!(f, "{},ramp_start,,,,,,,", scene.ramp_start());
+        if let (Some(bpm), Some(end)) = (args.bpm, scene.ramp_end()) {
+            // For marks, `time` holds the value.
+            let _ = writeln!(f, "0,bpm,{bpm},,,,,,");
+            let _ = writeln!(f, "{end},ramp_end,,,,,,,");
+        }
+        f
+    });
+    scene.log_played = event_log.is_some();
+    let mut logged_end = false;
     let mut announced_end = false;
     let mut last_status = 0.0;
     let music = match record::music_tracks(&args.music) {
+        Ok(_) if soundtrack_wav.is_some() => soundtrack_wav.iter().cloned().collect(),
         Ok(m) => m,
         Err(e) => {
             error!("{e}");
@@ -245,7 +349,9 @@ async fn run(args: Args, commits: Vec<log::Commit>, repos: Vec<String>) {
     let mut recorder = args.output.clone().map(|o| {
         let target = render_target_msaa(args.width as u32, args.height as u32);
         target.texture.set_filter(FilterMode::Linear);
-        (Recorder::new(o, args.fps, music.clone(), args.music_fade), target)
+        // The soundtrack fades itself; a short fade just avoids a click.
+        let fade = if soundtrack_wav.is_some() { 0.1 } else { args.music_fade };
+        (Recorder::new(o, args.fps, music.clone(), fade), target)
     });
 
     loop {
@@ -256,6 +362,8 @@ async fn run(args: Args, commits: Vec<log::Commit>, repos: Vec<String>) {
             scene.handle_input();
             scene.view = vec2(screen_width(), screen_height());
             scene.update(get_frame_time().min(0.1));
+            let t = scene.now();
+            write_events(&mut event_log, &mut scene, t, &mut logged_end);
             scene.draw();
             if scene.time_since_end().is_some() && !announced_end {
                 announced_end = true;
@@ -272,6 +380,7 @@ async fn run(args: Args, commits: Vec<log::Commit>, repos: Vec<String>) {
         let (w, h) = (args.width as f32, args.height as f32);
         scene.view = vec2(w, h);
         scene.update(1.0 / args.fps as f32);
+        write_events(&mut event_log, &mut scene, rec.frames as f32 / args.fps as f32, &mut logged_end);
         if let Some(log) = camera_log.as_mut() {
             let (c, s) = scene.camera_state();
             let _ = writeln!(log, "{},{},{},{}", rec.frames as f32 / args.fps as f32, c.x, c.y, s);
@@ -311,6 +420,10 @@ async fn run(args: Args, commits: Vec<log::Commit>, repos: Vec<String>) {
         next_frame().await;
     }
 
+    if let Some(mut log) = event_log {
+        let t = recorder.as_ref().map_or(scene.now(), |(rec, _)| rec.frames as f32 / args.fps as f32);
+        let _ = writeln!(log, "{t},stop,,,,,,,");
+    }
     if let Some((rec, _)) = recorder {
         let frames = rec.frames;
         let output = args.output.unwrap();
@@ -318,7 +431,11 @@ async fn run(args: Args, commits: Vec<log::Commit>, repos: Vec<String>) {
         if !music.is_empty() {
             info!("then adding music (one more quick ffmpeg pass)");
         }
-        match rec.finish() {
+        let result = rec.finish();
+        if let Some(wav) = &soundtrack_wav {
+            let _ = std::fs::remove_file(wav);
+        }
+        match result {
             Ok(()) => info!(
                 "wrote {} of video to {}",
                 format_duration(frames as f64 / args.fps as f64),
@@ -367,6 +484,24 @@ fn load_font(requested: Option<&std::path::Path>) -> Option<Font> {
 }
 
 /// Rough animation length in seconds, mirroring the playback clock and its auto-skip.
+/// Write the commits played this frame, and the end of history, to the event log.
+fn write_events(log: &mut Option<std::io::BufWriter<std::fs::File>>, scene: &mut Scene, t: f32, logged_end: &mut bool) {
+    let Some(log) = log.as_mut() else { return };
+    for p in scene.played.drain(..) {
+        let _ = writeln!(log, "{},commit,{},{},{},{},{},{},{}",
+            p.at, p.time, csv(&p.author), p.added, p.modified, p.deleted, csv(&p.area), csv(&p.ext));
+    }
+    if !*logged_end && scene.time_since_end().is_some() {
+        *logged_end = true;
+        let _ = writeln!(log, "{t},history_end,,,,,,,");
+    }
+}
+
+/// Quote a CSV field when it needs it.
+fn csv(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() }
+}
+
 fn estimate_length(commits: &[log::Commit], seconds_per_day: f64, auto_skip: f64) -> f64 {
     commits
         .windows(2)

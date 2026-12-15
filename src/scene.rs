@@ -1,6 +1,6 @@
 //! Playback of the commit history and rendering of the animated scene.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use macroquad::prelude::*;
 
@@ -50,6 +50,7 @@ const ADD: Color = Color::new(0.35, 1.0, 0.45, 1.0);
 const MODIFY: Color = Color::new(1.0, 0.75, 0.25, 1.0);
 const DELETE: Color = Color::new(1.0, 0.3, 0.3, 1.0);
 
+#[derive(Clone)]
 pub struct Options {
     pub title: String,
     pub seconds_per_day: f64,
@@ -68,6 +69,18 @@ pub struct Options {
     pub outro: f32,
     /// Seconds to show a pulsing circle before the first commit builds out.
     pub intro: f32,
+    /// With a tempo, commits are released on 16th notes, so the picture shares the music's clock.
+    pub bpm: Option<f64>,
+    /// Bars over which commits go from landing freely to landing on the grid.
+    pub grid_ramp: f32,
+}
+
+/// A beat in the soundtrack for the picture to pulse on.
+#[derive(Clone, Copy, Debug)]
+pub struct Pulse {
+    pub time: f32,
+    pub strength: f32,
+    pub impact: bool,
 }
 
 struct User {
@@ -104,7 +117,33 @@ struct Camera {
     target: Option<(Vec2, f32)>,
 }
 
+/// A summary of changes as they were played, for `--event-log` (used to drive music).
+pub struct Played {
+    /// Animation time the changes were shown (on the grid when there is a tempo).
+    pub at: f32,
+    pub time: i64,
+    pub author: String,
+    pub added: u32,
+    pub modified: u32,
+    pub deleted: u32,
+    /// Most common top-level directory among the changes.
+    pub area: String,
+    /// Most common file extension among the changes.
+    pub ext: String,
+}
+
 pub struct Scene {
+    /// Filled as changes are played when `log_played` is set; drained by the caller.
+    pub played: Vec<Played>,
+    pub log_played: bool,
+    /// Only advance the clock and history, for working out when commits will be shown.
+    pub timing_only: bool,
+    /// Kicks and impacts to draw, sorted by time.
+    pub pulses: Vec<Pulse>,
+    /// Commits waiting for their grid position: (release time, commit).
+    pending: VecDeque<(f32, usize)>,
+    /// The largest recent commit: (time, centre of its files, size), where impacts radiate from.
+    last_big: Option<(f32, Vec2, usize)>,
     opts: Options,
     commits: Vec<Commit>,
     next_commit: usize,
@@ -163,6 +202,12 @@ impl Scene {
         tree.layout_speed = opts.layout_speed;
         tree.multi_repo = opts.repos.len() > 1;
         Scene {
+            played: Vec::new(),
+            log_played: false,
+            timing_only: false,
+            pulses: Vec::new(),
+            pending: VecDeque::new(),
+            last_big: None,
             opts,
             commits,
             next_commit: 0,
@@ -201,6 +246,11 @@ impl Scene {
     /// Animation seconds elapsed since the last commit was shown, if history has ended.
     pub fn time_since_end(&self) -> Option<f32> {
         self.finished_at.map(|t| self.now - t)
+    }
+
+    /// Seconds of animation played so far.
+    pub fn now(&self) -> f32 {
+        self.now
     }
 
     /// Camera centre (world) and scale (pixels per world unit).
@@ -266,6 +316,11 @@ impl Scene {
     }
 
     pub fn update(&mut self, dt: f32) {
+        if self.timing_only {
+            self.now += dt;
+            self.advance_history(dt as f64);
+            return;
+        }
         if !self.paused {
             self.now += dt;
             self.advance_history(dt as f64);
@@ -316,12 +371,59 @@ impl Scene {
             if commit.time as f64 > self.sim_time {
                 break;
             }
+            let release = self.release_time();
+            self.pending.push_back((release, self.next_commit));
             self.next_commit += 1;
-            self.apply_commit(self.next_commit - 1);
         }
-        if self.next_commit == self.commits.len() && self.finished_at.is_none() {
+        while let Some(&(release, index)) = self.pending.front() {
+            if release > self.now + 1e-4 {
+                break;
+            }
+            self.pending.pop_front();
+            // Shown at its grid time, which may fall just before this frame.
+            let now = self.now;
+            self.now = release.max(now - 1.0);
+            self.apply_commit(index);
+            self.now = now;
+        }
+        if self.next_commit == self.commits.len() && self.pending.is_empty() && self.finished_at.is_none() {
             self.finished_at = Some(self.now);
         }
+    }
+
+    /// When a commit that is due now should be shown: immediately at first, then pulled
+    /// towards the next 16th note until, after the ramp, every commit lands on the grid.
+    fn release_time(&self) -> f32 {
+        let Some(bpm) = self.opts.bpm else { return self.now };
+        let step = (60.0 / bpm / 4.0) as f32;
+        let start = self.ramp_start();
+        let ramp = (self.opts.grid_ramp * 16.0 * step).max(1e-3);
+        let q = ((self.now - start) / ramp).clamp(0.0, 1.0);
+        let q = q * q * (3.0 - 2.0 * q);
+        let grid = (self.now / step - 1e-4).ceil() * step;
+        self.now + q * (grid - self.now)
+    }
+
+    /// When history starts playing after the intro and build-out; the grid ramp starts here.
+    pub fn ramp_start(&self) -> f32 {
+        if self.build.is_empty() { self.opts.intro } else { self.opts.intro + BUILD_TIME }
+    }
+
+    /// When commits are all on the grid, if there is a tempo.
+    pub fn ramp_end(&self) -> Option<f32> {
+        self.opts.bpm.map(|bpm| self.ramp_start() + self.opts.grid_ramp * 4.0 * (60.0 / bpm) as f32)
+    }
+
+    /// How strongly the current kick is showing, 0 to 1.
+    fn kick(&self) -> f32 {
+        let i = self.pulses.partition_point(|p| p.time <= self.now);
+        self.pulses[..i]
+            .iter()
+            .rev()
+            .filter(|p| !p.impact)
+            .take(1)
+            .map(|p| p.strength * (-(self.now - p.time) / 0.14).exp())
+            .sum()
     }
 
     fn apply_commit(&mut self, index: usize) {
@@ -344,6 +446,12 @@ impl Scene {
                 count(Action::Delete),
                 c.changes[0].path
             );
+        }
+        if self.log_played {
+            self.played.push(summarise(&self.commits[index], from, to, self.now));
+        }
+        if self.timing_only {
+            return;
         }
         let now = self.now;
         let author = self.commits[index].author.clone();
@@ -398,6 +506,12 @@ impl Scene {
             }
         }
         self.tree.record_commit(&touched);
+        if count > 0 {
+            let fresh = self.last_big.is_none_or(|(t, _, n)| self.now - t > 0.5 || count >= n);
+            if fresh {
+                self.last_big = Some((self.now, sum / count as f32, count));
+            }
+        }
         let scale = self.camera.scale;
         let idle_limit = self.user_idle() + 0.5;
         let u = &mut self.users[user];
@@ -637,7 +751,8 @@ impl Scene {
 
     pub fn draw(&self) {
         let backdrop = self.backdrop.get_or_init(Backdrop::new);
-        backdrop.draw(self.view, self.now, -self.camera.center * 0.02);
+        let kick = self.kick();
+        backdrop.draw(self.view, self.now, -self.camera.center * 0.02, kick);
         let scale = self.camera.scale;
         let tree = &self.tree;
 
@@ -655,12 +770,12 @@ impl Scene {
                 }
                 let a = self.to_screen(d.pos);
                 let b = self.to_screen(tree.dirs[p].pos);
-                draw_line(a.x, a.y, b.x, b.y, edge_width, EDGE);
+                draw_line(a.x, a.y, b.x, b.y, edge_width, with_alpha(EDGE, EDGE.a + 0.25 * kick));
             }
         }
 
         // Files: coloured by extension, flashing the action colour when touched.
-        let file_r = (FILE_RADIUS * scale).max(1.2);
+        let file_r = (FILE_RADIUS * scale).max(1.2) * (1.0 + 0.35 * kick);
         for f in tree.files.iter().filter(|f| f.alive) {
             let p = self.to_screen(f.pos);
             let age = self.now - f.last_touch;
@@ -742,7 +857,30 @@ impl Scene {
             }
         }
 
+        self.draw_impacts();
         self.draw_hud();
+    }
+
+    /// A shockwave from the biggest recent commit on each impact in the soundtrack.
+    fn draw_impacts(&self) {
+        const LIFE: f32 = 1.2;
+        let i = self.pulses.partition_point(|p| p.time <= self.now);
+        let Some(p) = self.pulses[..i].iter().rev().find(|p| p.impact) else { return };
+        let t = (self.now - p.time) / LIFE;
+        if t >= 1.0 {
+            return;
+        }
+        let centre = match self.last_big {
+            Some((at, pos, _)) if (at - p.time).abs() < 0.5 => self.to_screen(pos),
+            _ => self.to_screen(self.camera.center),
+        };
+        let ease = 1.0 - (1.0 - t).powi(3);
+        let r = 20.0 + ease * self.view.y * 0.6;
+        let alpha = p.strength * (1.0 - t);
+        ring(centre.x, centre.y, r, 3.0 * (1.0 - t) + 1.0, with_alpha(WHITE, 0.55 * alpha));
+        ring(centre.x, centre.y, r * 0.8, 1.5, with_alpha(WHITE, 0.25 * alpha));
+        let flash = p.strength * (-(self.now - p.time) / 0.12).exp();
+        draw_rectangle(0.0, 0.0, self.view.x, self.view.y, with_alpha(WHITE, 0.07 * flash));
     }
 
     /// A soft disc behind each repository's cluster, labelled with its name.
@@ -769,8 +907,10 @@ impl Scene {
             Some(d) if d.alive => self.to_screen(d.pos),
             _ => vec2(self.view.x * 0.5, (HEADER + self.view.y - FOOTER) * 0.5),
         };
-        let phase = (self.now * 0.8).fract();
-        let breathe = 0.5 - 0.5 * (self.now * 0.8 * std::f32::consts::TAU).cos();
+        let rate = self.opts.bpm.map_or(0.8, |bpm| (bpm / 120.0) as f32);
+        let phase = (self.now * rate).fract();
+        // Largest on the beat, as the ripple leaves.
+        let breathe = 0.5 + 0.5 * (self.now * rate * std::f32::consts::TAU).cos();
         let r = 26.0 + 6.0 * breathe;
         circle(centre.x, centre.y, r, with_alpha(color, (0.12 + 0.1 * breathe) * alpha));
         ring(centre.x, centre.y, r, 2.0, with_alpha(color, 0.7 * alpha));
@@ -995,6 +1135,35 @@ impl Scene {
     }
 }
 
+/// Summarise changes `from..to` of a commit for the event log.
+fn summarise(commit: &Commit, from: usize, to: usize, at: f32) -> Played {
+    fn most_common<'a>(items: impl Iterator<Item = &'a str>) -> String {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for item in items {
+            *counts.entry(item).or_default() += 1;
+        }
+        // Ties break by name so the log is reproducible.
+        counts.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(a.0))).map(|(k, _)| k.to_string()).unwrap_or_default()
+    }
+    let changes = &commit.changes[from..to];
+    let count = |a: Action| changes.iter().filter(|c| c.action == a).count() as u32;
+    let area = most_common(changes.iter().map(|c| c.path.split_once('/').map_or(".", |(top, _)| top)));
+    let ext = most_common(changes.iter().map(|c| {
+        let name = c.path.rsplit('/').next().unwrap_or("");
+        name.rsplit_once('.').map_or("", |(stem, ext)| if stem.is_empty() { "" } else { ext })
+    }));
+    Played {
+        at,
+        time: commit.time,
+        author: commit.author.clone(),
+        added: count(Action::Add),
+        modified: count(Action::Modify),
+        deleted: count(Action::Delete),
+        area,
+        ext: ext.to_lowercase(),
+    }
+}
+
 /// The opening burst the intro builds out: the first repository's first commits, up to about
 /// 60 changes, within 90 days of the start. Returned as (commit, change) pairs, shallow paths
 /// first (deletions last), plus the index of the first commit after the burst.
@@ -1056,6 +1225,8 @@ mod playback {
             follow: true,
             outro: 8.0,
             intro: 0.0,
+            bpm: None,
+            grid_ramp: 16.0,
         };
         let mut scene = Scene::new(commits, opts);
         scene.view = vec2(960.0, 540.0);
@@ -1320,5 +1491,81 @@ mod playback {
             mean(&after_big),
             mean(&typical)
         );
+    }
+}
+
+#[cfg(test)]
+mod timing {
+    use super::*;
+    use crate::log::Change;
+
+    fn history() -> Vec<Commit> {
+        let mut commits = (0..400)
+            .map(|i| Commit {
+                // Uneven gaps, including some long enough to be skipped.
+                time: 1_600_000_000 + i * 3_000 + (i % 7) * 40_000 + if i % 50 == 0 { 3_000_000 } else { 0 },
+                author: format!("author{}", i % 5),
+                changes: (0..(1 + i % 4))
+                    .map(|k| Change {
+                        action: if k == 0 && i % 3 == 0 { Action::Add } else { Action::Modify },
+                        path: format!("dir{}/file{}.rs", i % 6, (i + k) % 30),
+                    })
+                    .collect(),
+            })
+            .collect::<Vec<_>>();
+        // Loading sorts real histories by time; do the same.
+        commits.sort_by_key(|c| c.time);
+        commits
+    }
+
+    fn options() -> Options {
+        Options {
+            title: String::new(),
+            seconds_per_day: 0.2,
+            auto_skip: 1.0,
+            user_idle: 3.0,
+            layout_speed: 1.0,
+            show_filenames: false,
+            show_dirnames: false,
+            show_usernames: false,
+            show_legend: false,
+            repos: vec!["repo".into()],
+            follow: true,
+            outro: 2.0,
+            intro: 3.0,
+            bpm: Some(122.0),
+            grid_ramp: 4.0,
+        }
+    }
+
+    fn play(timing_only: bool) -> Vec<(f32, i64, u32)> {
+        let mut scene = Scene::new(history(), options());
+        scene.view = vec2(960.0, 540.0);
+        scene.timing_only = timing_only;
+        scene.log_played = true;
+        while scene.time_since_end().is_none_or(|t| t < 1.0) {
+            scene.update(1.0 / 60.0);
+        }
+        scene.played.iter().map(|p| (p.at, p.time, p.added + p.modified + p.deleted)).collect()
+    }
+
+    /// The soundtrack is composed from a timing-only pass, so it must match full playback.
+    #[test]
+    fn timing_pass_matches_playback() {
+        let (fast, full) = (play(true), play(false));
+        assert!(fast.len() > 400, "the opening build-out plays as extra rows");
+        assert_eq!(fast, full);
+    }
+
+    /// After the ramp, every commit is shown on a 16th note.
+    #[test]
+    fn commits_land_on_the_grid() {
+        let scene = Scene::new(history(), options());
+        let end = scene.ramp_end().unwrap();
+        let step = 60.0 / 122.0 / 4.0;
+        for (at, _, _) in play(true).into_iter().filter(|p| p.0 > end + 0.01) {
+            let off = (at as f64 / step).fract();
+            assert!(off < 1e-3 || off > 1.0 - 1e-3, "commit at {at} is off the grid");
+        }
     }
 }
