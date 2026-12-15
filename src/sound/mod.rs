@@ -20,6 +20,8 @@ use crate::scene::{Played, Pulse};
 
 /// D dorian, one chord per 4-bar phrase: Dm9, Fmaj7#11, Am9, G6/9.
 const CHORDS: [[i32; 5]; 4] = [[50, 53, 57, 60, 64], [53, 57, 59, 60, 64], [45, 52, 55, 59, 60], [43, 50, 57, 60, 64]];
+/// Peak level of the music, with headroom for AAC encoding, which overshoots by about 2 dB.
+const CEILING_DB: f32 = -2.5;
 const BASS_ROOTS: [i32; 4] = [38, 41, 33, 31];
 /// Walk through chord tones; the busiest area of the codebase at each step shifts it.
 const ARP_PATTERN: [usize; 16] = [0, 2, 4, 1, 3, 5, 2, 4, 6, 4, 2, 5, 3, 1, 4, 2];
@@ -400,7 +402,7 @@ pub fn compose(events: &[Played], marks: &Marks) -> Soundtrack {
         s[0] *= lift;
         s[1] *= lift;
     }
-    dsp::limit(&mut out, -1.0, 5.0, 120.0);
+    dsp::limit(&mut out, CEILING_DB, 5.0, 120.0);
     let mut peak = 0.0f32;
     for (i, s) in out.iter_mut().enumerate() {
         let t = i as f32 / SR;
@@ -410,7 +412,7 @@ pub fn compose(events: &[Played], marks: &Marks) -> Soundtrack {
         peak = peak.max(s[0].abs()).max(s[1].abs());
     }
     if peak > 0.0 {
-        let g = dsp::db(-1.0) / peak;
+        let g = dsp::db(CEILING_DB) / peak;
         for s in out.iter_mut() {
             s[0] *= g;
             s[1] *= g;
