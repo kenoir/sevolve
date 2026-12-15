@@ -1,0 +1,13 @@
+[package]
+name = "sevolve"
+version = "0.1.0"
+edition = "2024"
+description = "Animated visualisation of a source code repository's history"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+macroquad = { version = "0.4", default-features = false }
+
+# Dependencies are optimised even in debug builds so the animation stays smooth.
+[profile.dev.package."*"]
+opt-level = 3
